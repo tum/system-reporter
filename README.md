@@ -133,7 +133,8 @@ echo '0 4 * * * root /usr/local/bin/tum-system-report --random-delay 3600 >/dev/
 
 ### PHP-Anwendungen ohne Laravel (Shared Webhosting)
 
-Für WordPress, Symfony oder eigene Composer-Projekte, z. B. auf dem
+Für Symfony oder eigene Composer-Projekte (WordPress und Joomla: siehe
+[unten](#wordpress-und-joomla)), z. B. auf dem
 Shared Webhosting des LRZ: Im Portal die Anwendung als *Webanwendung*
 anlegen (als Server den gemeinsam genutzten Webhosting-Server wählen), ein
 Token erzeugen und das Skript als normaler Benutzer per Cron laufen lassen.
@@ -164,6 +165,46 @@ echo 'TOKEN=itps_…' > ~/.tum-system-report.conf
 - Betriebssystem und Patchstand meldet das Skript wie immer mit; liegt die
   Anwendung im Portal auf einem gemeinsam genutzten Server, stehen diese
   Befunde dort und nicht bei der Anwendung.
+
+### WordPress und Joomla
+
+`--wordpress DIR` bzw. `--joomla DIR` (das Verzeichnis mit `wp-includes`
+bzw. `administrator`) melden die Version des CMS als `app.framework` und die
+installierten Erweiterungen samt Version als `packages.wordpress` bzw.
+`packages.joomla`. Einrichtung wie oben, nur mit der CMS-Option statt
+`--composer`:
+
+```bash
+~/bin/tum-system-report --config ~/.tum-system-report.conf \
+  --wordpress ~/webroot/meine-seite --php /usr/bin/php8.3 --dry-run
+```
+
+- Gelesen werden nur Dateien, ausgeführt wird nichts von der Seite:
+  WordPress `wp-includes/version.php`, die Header der Plugins
+  (`wp-content/plugins`, `mu-plugins`) und Themes (`style.css`); Joomla
+  `libraries/src/Version.php` (sonst `administrator/manifests/files/joomla.xml`)
+  und die XML-Manifeste von Komponenten, Modulen, Plugins, Templates,
+  Paketen und Bibliotheken.
+- Gemeldet wird alles, was installiert ist, auch Deaktiviertes: der Code liegt
+  trotzdem im Webroot. Ob etwas aktiv ist, stünde nur in der Datenbank, und die
+  liest das Skript nicht.
+- Joomla-Kernerweiterungen fallen weg, sie haben den Stand des Kerns:
+  erkannt an der Liste in `libraries/src/Extension/ExtensionHelper.php`
+  (Joomla 4+), am Autor „Joomla! Project“ oder am Copyright von Open Source
+  Matters (mitgelieferte Fremdbibliotheken wie TinyMCE). Erweiterungen ohne
+  lesbare Version fallen ebenfalls weg.
+- Einträge: `{"type", "name", "version"}`; `name` ist der Slug (WordPress)
+  bzw. das Element (`com_…`, `mod_…`, `plg_<gruppe>_<name>`, `pkg_…`).
+  Joomla-Module und -Templates des Backends tragen zusätzlich
+  `"client": "administrator"`.
+- Bedrock: `--wordpress` auf das Kernverzeichnis (`web/wp`); Plugins und
+  Themes liest das Skript dann aus `web/app`.
+- Mit `--wordpress`, `--joomla` oder `--composer` meldet das Skript auch die
+  Version der PHP-CLI (`runtime.php`, `sapi: cli`). Auf Shared Hosting
+  kann die CLI eine andere Version haben als die Webseite: `--php` auf das
+  Binary der Web-Version setzen.
+- Eine CMS-Option je Aufruf; `--composer` lässt sich dazu kombinieren (z. B.
+  Bedrock).
 
 ### Python-Anwendungen und Container-Images (CI)
 
@@ -218,6 +259,14 @@ unterstützt: Die Linie ist EOL, und Composer blockiert alle 11.x-Versionen
 wegen offener Sicherheitslücken.
 
 ## Änderungen
+
+### 2.5.0
+
+- `bin/tum-system-report --wordpress DIR` / `--joomla DIR`: Version des CMS
+  (`app.framework`) und installierte Plugins, Themes und Erweiterungen
+  (`packages.wordpress`, `packages.joomla`), nur aus Dateien gelesen
+- `runtime.php` (Version der PHP-CLI), sobald das Skript PHP braucht
+  (`--composer`, `--wordpress`, `--joomla`)
 
 ### 2.4.0
 
