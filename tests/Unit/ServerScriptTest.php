@@ -205,6 +205,105 @@ SH);
         $this->assertSame(['packages.composer: php not found'], $payload['collect_errors']);
     }
 
+    public function test_wordpress_core_plugins_and_themes(): void
+    {
+        $wp = $this->root.'/srv/wp';
+        $files = [
+            'wp-includes/version.php' => "<?php\n/**\n * @global string \$wp_version\n */\n\$wp_version = '6.7.1';\n",
+            // Würde beim Ausführen abbrechen: das Skript darf ihn nur lesen.
+            'wp-content/plugins/akismet/akismet.php' => "<?php\n/**\n * Plugin Name: Akismet Anti-spam\n * Version: 5.3.5\n */\nexit(1);\n",
+            'wp-content/plugins/akismet/index.php' => "<?php\n// Silence is golden.\n",
+            'wp-content/plugins/hello.php' => "<?php\n/*\nPlugin Name: Hello Dolly\nVersion: 1.7.2\n*/\n",
+            'wp-content/plugins/ohne-version/ohne-version.php' => "<?php\n/* Plugin Name: Ohne Version */\n",
+            'wp-content/plugins/kein-plugin.php' => "<?php\n// kein Header\n",
+            'wp-content/mu-plugins/loader.php' => "<?php\n/**\n * Plugin Name: Loader\n * Version: 2.0\n */\n",
+            'wp-content/themes/twentytwentyfive/style.css' => "/*\nTheme Name: Twenty Twenty-Five\nVersion: 1.0 */\n",
+            'wp-content/themes/kaputt/style.css' => "/* Theme Name: Kaputt\nVersion: <script> */\n",
+        ];
+        foreach ($files as $file => $content) {
+            @mkdir(dirname($wp.'/'.$file), 0777, true);
+            file_put_contents($wp.'/'.$file, $content);
+        }
+
+        $result = $this->runScript(['--dry-run', '--php', PHP_BINARY, '--wordpress', $wp]);
+        $this->assertSame(0, $result['exit'], $result['stderr']);
+        $payload = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertSame(['name' => 'wordpress', 'version' => '6.7.1'], $payload['app']['framework']);
+        $this->assertSame(['version' => PHP_VERSION, 'sapi' => 'cli'], $payload['runtime']['php']);
+        $this->assertSame([
+            ['type' => 'mu-plugin', 'name' => 'loader', 'version' => '2.0'],
+            ['type' => 'plugin', 'name' => 'akismet', 'version' => '5.3.5'],
+            ['type' => 'plugin', 'name' => 'hello', 'version' => '1.7.2'],
+            ['type' => 'theme', 'name' => 'twentytwentyfive', 'version' => '1.0'],
+        ], $payload['packages']['wordpress']);
+        $this->assertContains('runtime', $payload['reporter']['capabilities']);
+        $this->assertContains('packages', $payload['reporter']['capabilities']);
+        $this->assertArrayNotHasKey('collect_errors', $payload);
+        $this->assertStringNotContainsString($this->root, $result['stdout'], 'keine Pfade im Payload');
+    }
+
+    public function test_joomla_core_version_and_third_party_extensions(): void
+    {
+        $j = $this->root.'/srv/joomla';
+        $manifest = fn (string $type, string $author, string $version) => "<?xml version=\"1.0\"?>\n<extension type=\"{$type}\" method=\"upgrade\">\n\t<name>x</name>\n\t<author>{$author}</author>\n\t<version>{$version}</version>\n</extension>\n";
+        $files = [
+            'libraries/src/Version.php' => "<?php\nfinal class Version\n{\n    public const MAJOR_VERSION = 5;\n    public const MINOR_VERSION = 4;\n    public const PATCH_VERSION = 3;\n    public const EXTRA_VERSION = '';\n}\n",
+            'administrator/components/com_content/content.xml' => $manifest('component', 'Joomla! Project', '5.4.3'),
+            'administrator/components/com_akeebabackup/akeebabackup.xml' => $manifest('component', 'Akeeba Ltd', '9.9.1'),
+            'administrator/modules/mod_login/mod_login.xml' => $manifest('module', 'Joomla! Project', '5.4.3'),
+            'modules/mod_foo/mod_foo.xml' => $manifest('module', 'Foo GmbH', '1.2.0'),
+            'plugins/system/sef/sef.xml' => $manifest('plugin', 'Joomla! Project', '5.4.3'),
+            'plugins/system/jce/jce.xml' => $manifest('plugin', 'Ryan Demmer', '2.9.80'),
+            'templates/cassiopeia/templateDetails.xml' => $manifest('template', 'Joomla! Project', '1.0'),
+            'templates/yootheme/templateDetails.xml' => $manifest('template', 'YOOtheme', '4.5.10'),
+            'administrator/manifests/packages/pkg_akeebabackup.xml' => $manifest('package', 'Akeeba Ltd', '9.9.1'),
+        ];
+        foreach ($files as $file => $content) {
+            @mkdir(dirname($j.'/'.$file), 0777, true);
+            file_put_contents($j.'/'.$file, $content);
+        }
+
+        $result = $this->runScript(['--dry-run', '--php', PHP_BINARY, '--joomla', $j]);
+        $this->assertSame(0, $result['exit'], $result['stderr']);
+        $payload = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertSame(['name' => 'joomla', 'version' => '5.4.3'], $payload['app']['framework']);
+        $this->assertSame([
+            ['type' => 'component', 'name' => 'com_akeebabackup', 'version' => '9.9.1'],
+            ['type' => 'module', 'name' => 'mod_foo', 'version' => '1.2.0'],
+            ['type' => 'package', 'name' => 'pkg_akeebabackup', 'version' => '9.9.1'],
+            ['type' => 'plugin', 'name' => 'plg_system_jce', 'version' => '2.9.80'],
+            ['type' => 'template', 'name' => 'yootheme', 'version' => '4.5.10'],
+        ], $payload['packages']['joomla'], 'ohne Kernerweiterungen');
+        $this->assertArrayNotHasKey('collect_errors', $payload);
+    }
+
+    public function test_joomla_version_from_core_manifest_and_missing_directories(): void
+    {
+        mkdir($this->root.'/srv/j3/administrator/manifests/files', 0777, true);
+        file_put_contents($this->root.'/srv/j3/administrator/manifests/files/joomla.xml', "<?xml version=\"1.0\"?>\n<extension type=\"file\">\n<version>3.10.12</version>\n</extension>\n");
+
+        $payload = json_decode($this->runScript(['--dry-run', '--php', PHP_BINARY, '--joomla', $this->root.'/srv/j3'])['stdout'], true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(['name' => 'joomla', 'version' => '3.10.12'], $payload['app']['framework']);
+        $this->assertArrayNotHasKey('packages', $payload);
+
+        $payload = json_decode($this->runScript(['--dry-run', '--php', PHP_BINARY, '--wordpress', $this->root.'/srv/fehlt'])['stdout'], true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(['name' => 'wordpress'], $payload['app']['framework']);
+        $this->assertSame([
+            'app.framework: wp-includes/version.php not found',
+            'packages.wordpress: wp-content not found',
+        ], $payload['collect_errors']);
+    }
+
+    public function test_only_one_cms_option(): void
+    {
+        $result = $this->runScript(['--dry-run', '--wordpress', '/a', '--joomla', '/b']);
+
+        $this->assertSame(2, $result['exit']);
+        $this->assertStringContainsString('Nur eine Option', $result['stderr']);
+    }
+
     public function test_python_runtime_and_packages(): void
     {
         $python = trim((string) shell_exec('command -v python3'));

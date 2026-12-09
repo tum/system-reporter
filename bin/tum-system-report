@@ -8,6 +8,7 @@
 #
 #   tum-system-report [--dry-run] [--config DATEI] [--random-delay SEKUNDEN]
 #                     [--composer VERZEICHNIS]... [--php PHP-BINARY]
+#                     [--wordpress VERZEICHNIS | --joomla VERZEICHNIS]
 #                     [--python PYTHON-BINARY] [--container]
 #                     [--hostname NAME] [--environment ENV]
 #                     [--app-name NAME] [--app-version VERSION]
@@ -16,6 +17,11 @@
 # --composer meldet die installierten Composer-Pakete einer PHP-Anwendung
 # ohne Laravel (WordPress, Symfony, …) für den Schwachstellen-Abgleich;
 # mehrfach angebbar. Braucht dafür die PHP-CLI (Default: php).
+# --wordpress / --joomla melden Version des CMS sowie Plugins, Themes und
+# Erweiterungen samt Version. Gelesen werden nur Dateien (version.php,
+# Plugin-Header, XML-Manifeste); Code der Seite wird nicht ausgeführt.
+# Mit --composer, --wordpress oder --joomla wird auch die Version der
+# PHP-CLI gemeldet: --php auf die Version zeigen lassen, mit der die Seite läuft.
 # --python meldet Version und installierte Pakete dieses Python (z. B. eines
 # venv) für Support-Ende und Schwachstellen-Abgleich.
 # --container: Meldung aus einem Container-Image (z. B. in der CI). Kernel,
@@ -32,7 +38,7 @@
 
 set -euo pipefail
 
-VERSION="2.4.0"
+VERSION="2.5.0"
 SCHEMA="tum.system-report/v2"
 DEFAULT_URL="https://portal.it.tum.de/interface/systems/report"
 
@@ -48,6 +54,8 @@ random_delay=0
 composer_dirs=()
 php_bin="${TUM_SYSTEM_REPORT_PHP:-php}"
 python_bin=""
+cms_kind=""
+cms_dir=""
 container=0
 hostname_override=""
 environment=""
@@ -56,7 +64,7 @@ app_version=""
 send_payload=""
 
 usage() {
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 while [ $# -gt 0 ]; do
@@ -65,6 +73,13 @@ while [ $# -gt 0 ]; do
         --config) config_file="${2:?--config braucht eine Datei}"; shift ;;
         --random-delay) random_delay="${2:?--random-delay braucht Sekunden}"; shift ;;
         --composer) composer_dirs+=("${2:?--composer braucht ein Verzeichnis}"); shift ;;
+        --wordpress|--joomla)
+            if [ -n "$cms_kind" ]; then
+                echo "Nur eine Option --wordpress oder --joomla je Aufruf (ein Token je Anwendung)." >&2
+                exit 2
+            fi
+            cms_kind="${1#--}"
+            cms_dir="${2:?$1 braucht ein Verzeichnis}"; shift ;;
         --php) php_bin="${2:?--php braucht ein PHP-Binary}"; shift ;;
         --python) python_bin="${2:?--python braucht ein Python-Binary}"; shift ;;
         --container) container=1 ;;
@@ -352,6 +367,228 @@ composer_value() {
     return 0
 }
 
+# --- PHP-Laufzeit -------------------------------------------------------
+
+# Version der PHP-CLI, sobald PHP ohnehin gebraucht wird. Auf Shared
+# Hosting kann sie von der Web-Version abweichen (darum --php).
+php_runtime_json=""
+
+php_runtime_value() {
+    local version
+    [ "${#composer_dirs[@]}" -eq 0 ] && [ -z "$cms_kind" ] && return 0
+    command -v "$php_bin" >/dev/null 2>&1 || return 0
+    version="$("$php_bin" -r 'echo PHP_VERSION;' 2>/dev/null || true)"
+    case "$version" in
+        [0-9]*.*) php_runtime_json="$(json_obj version "$(json_str_max "$version" 30)" sapi '"cli"')" ;;
+        *) errors+=("runtime.php: php failed") ;;
+    esac
+    return 0
+}
+
+# --- WordPress und Joomla ----------------------------------------------
+
+# Liest nur Dateien, führt nichts davon aus (kein include): Version des
+# Kerns und installierte Plugins, Themes und Erweiterungen samt Version,
+# aktiv oder nicht (deaktivierte liegen trotzdem erreichbar im Webroot).
+# Joomla-Kernerweiterungen (Autor "Joomla! Project") fallen weg, sie haben
+# den Stand des Kerns. Zeile 1: {"name","version"} des CMS, Zeile 2:
+# [{"type","name","version"}]. Fehler auf stderr, ohne Pfade.
+# Bewusst ohne neuere Syntax: auf Shared Hosting ist die CLI oft älter.
+read -r -d '' CMS_EXTRACT <<'PHP' || true
+$kind = $argv[1];
+$dir = rtrim($argv[2], '/');
+$label = 'packages.' . $kind;
+$errors = array();
+$packages = array();
+$version = null;
+
+function sr_head($file, $bytes) {
+    if (! @is_file($file)) { return null; }
+    $h = @fopen($file, 'rb');
+    if ($h === false) { return null; }
+    $s = @fread($h, $bytes);
+    fclose($h);
+    return $s === false ? null : str_replace("\r", "\n", $s);
+}
+// Datei-Header wie get_file_data() von WordPress.
+function sr_header($text, $name) {
+    if (! preg_match('/^(?:[ \t]*<\?php)?[ \t\/*#@]*' . preg_quote($name, '/') . ':(.*)$/mi', $text, $m)) { return null; }
+    $v = trim((string) preg_replace('/\s*(?:\*\/|\?>).*/', '', $m[1]));
+    return $v === '' ? null : $v;
+}
+function sr_version($v) {
+    if (! is_string($v)) { return null; }
+    $v = trim($v);
+    return ($v === '' || strlen($v) > 64 || ! preg_match('/^[0-9A-Za-z][0-9A-Za-z.+_~-]*$/', $v)) ? null : $v;
+}
+function sr_entries($dir) {
+    $out = array();
+    $list = @scandir($dir);
+    if (! is_array($list)) { return $out; }
+    foreach ($list as $e) {
+        if ($e !== '' && $e[0] !== '.') { $out[] = $e; }
+    }
+    return $out;
+}
+function sr_add(&$packages, $type, $name, $version) {
+    $version = sr_version($version);
+    if ($version === null || strlen($name) > 214 || ! preg_match('/^[0-9A-Za-z][0-9A-Za-z._-]*$/', $name)) { return; }
+    $packages[$type . '|' . strtolower($name)] = array('type' => $type, 'name' => $name, 'version' => $version);
+}
+function sr_single_plugin_header($file) {
+    $head = sr_head($file, 8192);
+    return ($head !== null && sr_header($head, 'Plugin Name') !== null) ? $head : null;
+}
+// type-Attribut, version und author eines Joomla-Manifests.
+function sr_manifest($file) {
+    $xml = sr_head($file, 65536);
+    if ($xml === null || ! preg_match('/<extension\b[^>]*\btype\s*=\s*["\']([a-z]+)["\']/i', $xml, $t)) { return null; }
+    $v = preg_match('#<version>\s*([^<]*?)\s*</version>#i', $xml, $m) ? $m[1] : null;
+    $a = preg_match('#<author>\s*([^<]*?)\s*</author>#i', $xml, $m) ? $m[1] : '';
+    return array('type' => strtolower($t[1]), 'version' => $v, 'core' => (bool) preg_match('/^Joomla!? Project$/i', $a));
+}
+function sr_add_manifest(&$packages, $file, $type, $name) {
+    $m = sr_manifest($file);
+    if ($m !== null && ! $m['core']) { sr_add($packages, $type, $name, $m['version']); }
+}
+
+if ($kind === 'wordpress') {
+    $src = sr_head($dir . '/wp-includes/version.php', 65536);
+    if ($src === null) {
+        $errors[] = 'app.framework: wp-includes/version.php not found';
+    } elseif (preg_match('/\$wp_version\s*=\s*[\'"]([^\'"]+)[\'"]\s*;/', $src, $m)) {
+        $version = $m[1];
+    } else {
+        $errors[] = 'app.framework: wp_version not found';
+    }
+    $content = $dir . '/wp-content';
+    if (! @is_dir($content)) {
+        $errors[] = $label . ': wp-content not found';
+    } else {
+        foreach (sr_entries($content . '/plugins') as $entry) {
+            $path = $content . '/plugins/' . $entry;
+            if (@is_dir($path)) {
+                foreach (sr_entries($path) as $file) {
+                    if (substr($file, -4) === '.php' && ($head = sr_single_plugin_header($path . '/' . $file)) !== null) {
+                        sr_add($packages, 'plugin', $entry, sr_header($head, 'Version'));
+                        break;
+                    }
+                }
+            } elseif (substr($entry, -4) === '.php' && ($head = sr_single_plugin_header($path)) !== null) {
+                sr_add($packages, 'plugin', substr($entry, 0, -4), sr_header($head, 'Version'));
+            }
+        }
+        foreach (sr_entries($content . '/mu-plugins') as $entry) {
+            if (substr($entry, -4) === '.php' && ($head = sr_single_plugin_header($content . '/mu-plugins/' . $entry)) !== null) {
+                sr_add($packages, 'mu-plugin', substr($entry, 0, -4), sr_header($head, 'Version'));
+            }
+        }
+        foreach (sr_entries($content . '/themes') as $entry) {
+            $head = sr_head($content . '/themes/' . $entry . '/style.css', 8192);
+            if ($head !== null && sr_header($head, 'Theme Name') !== null) {
+                sr_add($packages, 'theme', $entry, sr_header($head, 'Version'));
+            }
+        }
+    }
+} elseif ($kind === 'joomla') {
+    // Joomla 3.8+: libraries/src/Version.php; sonst das Manifest des Kerns.
+    $src = sr_head($dir . '/libraries/src/Version.php', 65536);
+    if ($src !== null
+        && preg_match('/MAJOR_VERSION\s*=\s*(\d+)\s*;/', $src, $a)
+        && preg_match('/MINOR_VERSION\s*=\s*(\d+)\s*;/', $src, $b)
+        && preg_match('/PATCH_VERSION\s*=\s*(\d+)\s*;/', $src, $c)) {
+        $version = $a[1] . '.' . $b[1] . '.' . $c[1];
+        if (preg_match('/EXTRA_VERSION\s*=\s*[\'"]([^\'"]+)[\'"]/', $src, $d)) { $version .= '-' . $d[1]; }
+    } else {
+        $xml = sr_head($dir . '/administrator/manifests/files/joomla.xml', 65536);
+        if ($xml !== null && preg_match('#<version>\s*([^<\s]+)\s*</version>#i', $xml, $m)) {
+            $version = $m[1];
+        } else {
+            $errors[] = 'app.framework: joomla version not found';
+        }
+    }
+    if (! @is_dir($dir . '/administrator')) {
+        $errors[] = $label . ': administrator not found';
+    } else {
+        foreach (sr_entries($dir . '/administrator/components') as $com) {
+            if (strpos($com, 'com_') !== 0) { continue; }
+            $path = $dir . '/administrator/components/' . $com;
+            $candidates = array($path . '/' . substr($com, 4) . '.xml', $path . '/' . $com . '.xml');
+            foreach (sr_entries($path) as $file) {
+                if (substr($file, -4) === '.xml') { $candidates[] = $path . '/' . $file; }
+            }
+            foreach ($candidates as $file) {
+                $m = sr_manifest($file);
+                if ($m !== null && $m['type'] === 'component') {
+                    if (! $m['core']) { sr_add($packages, 'component', $com, $m['version']); }
+                    break;
+                }
+            }
+        }
+        foreach (array($dir . '/modules', $dir . '/administrator/modules') as $base) {
+            foreach (sr_entries($base) as $mod) {
+                sr_add_manifest($packages, $base . '/' . $mod . '/' . $mod . '.xml', 'module', $mod);
+            }
+        }
+        foreach (sr_entries($dir . '/plugins') as $group) {
+            foreach (sr_entries($dir . '/plugins/' . $group) as $plg) {
+                sr_add_manifest($packages, $dir . '/plugins/' . $group . '/' . $plg . '/' . $plg . '.xml', 'plugin', 'plg_' . $group . '_' . $plg);
+            }
+        }
+        foreach (array($dir . '/templates', $dir . '/administrator/templates') as $base) {
+            foreach (sr_entries($base) as $tpl) {
+                sr_add_manifest($packages, $base . '/' . $tpl . '/templateDetails.xml', 'template', $tpl);
+            }
+        }
+        foreach (array('packages' => 'package', 'libraries' => 'library') as $sub => $type) {
+            foreach (sr_entries($dir . '/administrator/manifests/' . $sub) as $file) {
+                if (substr($file, -4) === '.xml') {
+                    sr_add_manifest($packages, $dir . '/administrator/manifests/' . $sub . '/' . $file, $type, substr($file, 0, -4));
+                }
+            }
+        }
+    }
+}
+
+$framework = array('name' => $kind);
+if (sr_version($version) !== null) { $framework['version'] = sr_version($version); }
+ksort($packages);
+foreach ($errors as $e) { fwrite(STDERR, $e . "\n"); }
+echo json_encode($framework), "\n", json_encode(array_slice(array_values($packages), 0, 3000), JSON_UNESCAPED_SLASHES), "\n";
+PHP
+
+# Setzen $cms_framework_json und $cms_packages_json; Fehler landen in $errors.
+cms_framework_json=""
+cms_packages_json=""
+
+cms_value() {
+    local output err_file line framework packages
+    [ -z "$cms_kind" ] && return 0
+    cms_framework_json="$(json_obj name "$(json_str "$cms_kind")")"
+    if ! command -v "$php_bin" >/dev/null 2>&1; then
+        errors+=("packages.$cms_kind: php not found")
+        return 0
+    fi
+    err_file="$(mktemp)"
+    if ! output="$("$php_bin" -d display_errors=stderr -r "$CMS_EXTRACT" "$cms_kind" "$cms_dir" 2>"$err_file")"; then
+        errors+=("packages.$cms_kind: php failed")
+        output=""
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            app.framework:*|packages.*) errors+=("$line") ;;
+        esac
+    done < "$err_file"
+    rm -f "$err_file"
+    framework="$(printf '%s\n' "$output" | sed -n 1p)"
+    packages="$(printf '%s\n' "$output" | sed -n 2p)"
+    case "$framework" in '{'*'}') cms_framework_json="$framework" ;; esac
+    case "$packages" in
+        '['*']') [ "$packages" != "[]" ] && cms_packages_json="$packages" ;;
+    esac
+    return 0
+}
+
 # --- Python ------------------------------------------------------------
 
 # Läuft mit -I (ohne Benutzer-site-packages, PYTHON*-Variablen und das
@@ -419,9 +656,13 @@ build_payload() {
         uptime="$(json_int "$(uptime_value)")"
     fi
     composer_value
+    cms_value
+    php_runtime_value
     python_value
-    [ -n "$python_runtime_json" ] && capabilities="$capabilities,\"runtime\""
-    if [ "${#composer_dirs[@]}" -gt 0 ] || [ -n "$python_bin" ]; then
+    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ]; then
+        capabilities="$capabilities,\"runtime\""
+    fi
+    if [ "${#composer_dirs[@]}" -gt 0 ] || [ -n "$python_bin" ] || [ -n "$cms_kind" ]; then
         capabilities="$capabilities,\"packages\""
     fi
     [ "$container" -eq 1 ] && capabilities="$capabilities,\"container\""
@@ -440,12 +681,14 @@ build_payload() {
     instance_obj="$(json_obj \
         hostname "$(json_str_max "${hostname_override:-$(hostname_value)}" 255)" \
         environment "$(json_str_max "$environment" 20)")"
-    app_obj="$(json_obj name "$(json_str_max "$app_name" 150)" version "$(json_str_max "$app_version" 64)")"
+    app_obj="$(json_obj name "$(json_str_max "$app_name" 150)" version "$(json_str_max "$app_version" 64)" framework "$cms_framework_json")"
     [ "$app_obj" = "{}" ] && app_obj=""
     runtime_obj=""
-    [ -n "$python_runtime_json" ] && runtime_obj="$(json_obj python "$python_runtime_json")"
+    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ]; then
+        runtime_obj="$(json_obj php "$php_runtime_json" python "$python_runtime_json")"
+    fi
 
-    packages_json="$(json_obj composer "$composer_json" pypi "$pypi_json")"
+    packages_json="$(json_obj composer "$composer_json" pypi "$pypi_json" "${cms_kind:-cms}" "$cms_packages_json")"
     [ "$packages_json" = "{}" ] && packages_json=""
 
     reporter_obj="$(json_obj \
