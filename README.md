@@ -188,10 +188,17 @@ installierten Erweiterungen samt Version als `packages.wordpress` bzw.
 - Gemeldet wird alles, was installiert ist, auch Deaktiviertes: der Code liegt
   trotzdem im Webroot. Ob etwas aktiv ist, stünde nur in der Datenbank, und die
   liest das Skript nicht.
-- Joomla-Kernerweiterungen (Autor „Joomla! Project“) fallen weg, sie haben den
-  Stand des Kerns. Erweiterungen ohne lesbare Version ebenso.
+- Joomla-Kernerweiterungen fallen weg, sie haben den Stand des Kerns:
+  erkannt an der Liste in `libraries/src/Extension/ExtensionHelper.php`
+  (Joomla 4+), am Autor „Joomla! Project“ oder am Copyright von Open Source
+  Matters (mitgelieferte Fremdbibliotheken wie TinyMCE). Erweiterungen ohne
+  lesbare Version fallen ebenfalls weg.
 - Einträge: `{"type", "name", "version"}`; `name` ist der Slug (WordPress)
   bzw. das Element (`com_…`, `mod_…`, `plg_<gruppe>_<name>`, `pkg_…`).
+  Joomla-Module und -Templates des Backends tragen zusätzlich
+  `"client": "administrator"`.
+- Bedrock: `--wordpress` auf das Kernverzeichnis (`web/wp`); Plugins und
+  Themes liest das Skript dann aus `web/app`.
 - Mit `--wordpress`, `--joomla` oder `--composer` meldet das Skript auch die
   Version der PHP-CLI (`runtime.php`, `sapi: cli`). Auf Shared Hosting
   kann die CLI eine andere Version haben als die Webseite: `--php` auf das

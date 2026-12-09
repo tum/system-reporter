@@ -258,6 +258,13 @@ SH);
             'templates/cassiopeia/templateDetails.xml' => $manifest('template', 'Joomla! Project', '1.0'),
             'templates/yootheme/templateDetails.xml' => $manifest('template', 'YOOtheme', '4.5.10'),
             'administrator/manifests/packages/pkg_akeebabackup.xml' => $manifest('package', 'Akeeba Ltd', '9.9.1'),
+            // Mitgelieferte Fremdbibliothek: Kern laut ExtensionHelper.
+            'plugins/editors/tinymce/tinymce.xml' => $manifest('plugin', 'Tiny Technologies, Inc', '6.8.4'),
+            'libraries/src/Extension/ExtensionHelper.php' => "<?php\nclass ExtensionHelper\n{\n    protected static \$coreExtensions = [\n        ['component', 'com_content', '', 1],\n        ['plugin', 'tinymce', 'editors', 0],\n    ];\n}\n",
+            // Kern laut Copyright (Joomla 3 ohne ExtensionHelper-Eintrag).
+            'templates/protostar/templateDetails.xml' => str_replace('</extension>', "\t<copyright>Copyright (C) 2005 - 2020 Open Source Matters, Inc.</copyright>\n</extension>", $manifest('template', 'Kyle Ledbetter', '1.0')),
+            // Gleicher Name in Website und Backend: beide melden.
+            'administrator/modules/mod_foo/mod_foo.xml' => $manifest('module', 'Foo GmbH', '1.0.0'),
         ];
         foreach ($files as $file => $content) {
             @mkdir(dirname($j.'/'.$file), 0777, true);
@@ -272,11 +279,32 @@ SH);
         $this->assertSame([
             ['type' => 'component', 'name' => 'com_akeebabackup', 'version' => '9.9.1'],
             ['type' => 'module', 'name' => 'mod_foo', 'version' => '1.2.0'],
+            ['type' => 'module', 'name' => 'mod_foo', 'version' => '1.0.0', 'client' => 'administrator'],
             ['type' => 'package', 'name' => 'pkg_akeebabackup', 'version' => '9.9.1'],
             ['type' => 'plugin', 'name' => 'plg_system_jce', 'version' => '2.9.80'],
             ['type' => 'template', 'name' => 'yootheme', 'version' => '4.5.10'],
         ], $payload['packages']['joomla'], 'ohne Kernerweiterungen');
         $this->assertArrayNotHasKey('collect_errors', $payload);
+    }
+
+    public function test_wordpress_bedrock_layout_and_php_warnings_on_stdout(): void
+    {
+        // Bedrock: Kern in web/wp, Inhalte in web/app.
+        $web = $this->root.'/srv/bedrock/web';
+        @mkdir($web.'/wp/wp-includes', 0777, true);
+        @mkdir($web.'/app/themes/sage', 0777, true);
+        file_put_contents($web.'/wp/wp-includes/version.php', "<?php\n\$wp_version = '6.8';\n");
+        file_put_contents($web.'/app/themes/sage/style.css', "/*\nTheme Name: Sage\nVersion: 10.1.0\n*/\n");
+        // PHP-CLI, die vor jeder Ausgabe eine Warnung auf stdout schreibt.
+        file_put_contents($this->root.'/bin/php', "#!/bin/sh\necho \"PHP Warning:  Module 'x' already loaded in Unknown on line 0\"\nexec '".PHP_BINARY."' \"\$@\"\n");
+        chmod($this->root.'/bin/php', 0755);
+
+        $result = $this->runScript(['--dry-run', '--php', $this->root.'/bin/php', '--wordpress', $web.'/wp']);
+        $this->assertSame(0, $result['exit'], $result['stderr']);
+        $payload = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertSame(PHP_VERSION, $payload['runtime']['php']['version']);
+        $this->assertSame([['type' => 'theme', 'name' => 'sage', 'version' => '10.1.0']], $payload['packages']['wordpress']);
     }
 
     public function test_joomla_version_from_core_manifest_and_missing_directories(): void

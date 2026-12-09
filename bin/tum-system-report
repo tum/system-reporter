@@ -15,7 +15,7 @@
 #   tum-system-report --send-payload DATEI [--config DATEI]
 #
 # --composer meldet die installierten Composer-Pakete einer PHP-Anwendung
-# ohne Laravel (WordPress, Symfony, …) für den Schwachstellen-Abgleich;
+# ohne Laravel (Symfony, Bedrock, …) für den Schwachstellen-Abgleich;
 # mehrfach angebbar. Braucht dafür die PHP-CLI (Default: php).
 # --wordpress / --joomla melden Version des CMS sowie Plugins, Themes und
 # Erweiterungen samt Version. Gelesen werden nur Dateien (version.php,
@@ -361,6 +361,8 @@ composer_value() {
         esac
     done < "$err_file"
     rm -f "$err_file"
+    # Nur die letzte Zeile: Startwarnungen der CLI landen sonst davor.
+    output="$(printf '%s\n' "$output" | tail -n1)"
     case "$output" in
         '['*']') [ "$output" != "[]" ] && composer_json="$output" ;;
     esac
@@ -377,7 +379,9 @@ php_runtime_value() {
     local version
     [ "${#composer_dirs[@]}" -eq 0 ] && [ -z "$cms_kind" ] && return 0
     command -v "$php_bin" >/dev/null 2>&1 || return 0
-    version="$("$php_bin" -r 'echo PHP_VERSION;' 2>/dev/null || true)"
+    # Warnungen der CLI (z. B. doppelt geladene Extension) gingen sonst auf
+    # stdout; nur die letzte Zeile ist die Version.
+    version="$("$php_bin" -d display_errors=stderr -r 'echo PHP_VERSION, "\n";' 2>/dev/null | tail -n1 || true)"
     case "$version" in
         [0-9]*.*) php_runtime_json="$(json_obj version "$(json_str_max "$version" 30)" sapi '"cli"')" ;;
         *) errors+=("runtime.php: php failed") ;;
@@ -390,9 +394,11 @@ php_runtime_value() {
 # Liest nur Dateien, führt nichts davon aus (kein include): Version des
 # Kerns und installierte Plugins, Themes und Erweiterungen samt Version,
 # aktiv oder nicht (deaktivierte liegen trotzdem erreichbar im Webroot).
-# Joomla-Kernerweiterungen (Autor "Joomla! Project") fallen weg, sie haben
-# den Stand des Kerns. Zeile 1: {"name","version"} des CMS, Zeile 2:
-# [{"type","name","version"}]. Fehler auf stderr, ohne Pfade.
+# Joomla-Kernerweiterungen fallen weg, sie haben den Stand des Kerns:
+# erkannt an der Liste in ExtensionHelper.php (Joomla 4+), am Autor
+# "Joomla! Project" oder am Copyright von Open Source Matters (mitgelieferte
+# Fremdbibliotheken wie TinyMCE). Zeile 1: {"name","version"} des CMS,
+# Zeile 2: [{"type","name","version"[,"client"]}]. Fehler auf stderr, ohne Pfade.
 # Bewusst ohne neuere Syntax: auf Shared Hosting ist die CLI oft älter.
 read -r -d '' CMS_EXTRACT <<'PHP' || true
 $kind = $argv[1];
@@ -430,26 +436,42 @@ function sr_entries($dir) {
     }
     return $out;
 }
-function sr_add(&$packages, $type, $name, $version) {
+// $client: "administrator" für Module und Templates des Backends, die
+// denselben Namen haben können wie eines der Website.
+function sr_add(&$packages, $type, $name, $version, $client = null) {
     $version = sr_version($version);
     if ($version === null || strlen($name) > 214 || ! preg_match('/^[0-9A-Za-z][0-9A-Za-z._-]*$/', $name)) { return; }
-    $packages[$type . '|' . strtolower($name)] = array('type' => $type, 'name' => $name, 'version' => $version);
+    $entry = array('type' => $type, 'name' => $name, 'version' => $version);
+    if ($client !== null) { $entry['client'] = $client; }
+    $packages[$type . '|' . strtolower($name) . '|' . $client] = $entry;
 }
 function sr_single_plugin_header($file) {
     $head = sr_head($file, 8192);
     return ($head !== null && sr_header($head, 'Plugin Name') !== null) ? $head : null;
 }
-// type-Attribut, version und author eines Joomla-Manifests.
+// Kernerweiterungen aus ExtensionHelper::$coreExtensions (Joomla 4+), als
+// "typ|name" wie in sr_add: ['plugin', 'tinymce', 'editors', 0] → plugin|plg_editors_tinymce.
+$core = array();
+$helper = sr_head($dir . '/libraries/src/Extension/ExtensionHelper.php', 262144);
+if ($helper !== null && preg_match_all('/(?:\[|array\()\s*[\'"](component|module|plugin|template|package|library)[\'"]\s*,\s*[\'"]([\w.-]+)[\'"]\s*,\s*[\'"]([\w.-]*)[\'"]/', $helper, $all, PREG_SET_ORDER)) {
+    foreach ($all as $e) {
+        $core[$e[1] . '|' . strtolower($e[1] === 'plugin' ? 'plg_' . $e[3] . '_' . $e[2] : $e[2])] = true;
+    }
+}
+// type-Attribut und version eines Joomla-Manifests; core: Autor oder
+// Copyright des Joomla-Projekts.
 function sr_manifest($file) {
     $xml = sr_head($file, 65536);
     if ($xml === null || ! preg_match('/<extension\b[^>]*\btype\s*=\s*["\']([a-z]+)["\']/i', $xml, $t)) { return null; }
     $v = preg_match('#<version>\s*([^<]*?)\s*</version>#i', $xml, $m) ? $m[1] : null;
     $a = preg_match('#<author>\s*([^<]*?)\s*</author>#i', $xml, $m) ? $m[1] : '';
-    return array('type' => strtolower($t[1]), 'version' => $v, 'core' => (bool) preg_match('/^Joomla!? Project$/i', $a));
+    $c = preg_match('#<copyright>\s*([^<]*?)\s*</copyright>#i', $xml, $m) ? $m[1] : '';
+    $core = preg_match('/^Joomla!? Project$/i', $a) || stripos($c, 'Open Source Matters') !== false;
+    return array('type' => strtolower($t[1]), 'version' => $v, 'core' => $core);
 }
-function sr_add_manifest(&$packages, $file, $type, $name) {
+function sr_add_manifest(&$packages, $core, $file, $type, $name, $client = null) {
     $m = sr_manifest($file);
-    if ($m !== null && ! $m['core']) { sr_add($packages, $type, $name, $m['version']); }
+    if ($m !== null && ! $m['core'] && ! isset($core[$type . '|' . strtolower($name)])) { sr_add($packages, $type, $name, $m['version'], $client); }
 }
 
 if ($kind === 'wordpress') {
@@ -461,7 +483,11 @@ if ($kind === 'wordpress') {
     } else {
         $errors[] = 'app.framework: wp_version not found';
     }
+    // Bedrock: Kern in web/wp, Inhalte in web/app.
     $content = $dir . '/wp-content';
+    if (! @is_dir($content) && (@is_dir(dirname($dir) . '/app/plugins') || @is_dir(dirname($dir) . '/app/themes'))) {
+        $content = dirname($dir) . '/app';
+    }
     if (! @is_dir($content)) {
         $errors[] = $label . ': wp-content not found';
     } else {
@@ -520,30 +546,28 @@ if ($kind === 'wordpress') {
             foreach ($candidates as $file) {
                 $m = sr_manifest($file);
                 if ($m !== null && $m['type'] === 'component') {
-                    if (! $m['core']) { sr_add($packages, 'component', $com, $m['version']); }
+                    if (! $m['core'] && ! isset($core['component|' . strtolower($com)])) { sr_add($packages, 'component', $com, $m['version']); }
                     break;
                 }
             }
         }
-        foreach (array($dir . '/modules', $dir . '/administrator/modules') as $base) {
-            foreach (sr_entries($base) as $mod) {
-                sr_add_manifest($packages, $base . '/' . $mod . '/' . $mod . '.xml', 'module', $mod);
+        foreach (array('' => null, '/administrator' => 'administrator') as $sub => $client) {
+            foreach (sr_entries($dir . $sub . '/modules') as $mod) {
+                sr_add_manifest($packages, $core, $dir . $sub . '/modules/' . $mod . '/' . $mod . '.xml', 'module', $mod, $client);
+            }
+            foreach (sr_entries($dir . $sub . '/templates') as $tpl) {
+                sr_add_manifest($packages, $core, $dir . $sub . '/templates/' . $tpl . '/templateDetails.xml', 'template', $tpl, $client);
             }
         }
         foreach (sr_entries($dir . '/plugins') as $group) {
             foreach (sr_entries($dir . '/plugins/' . $group) as $plg) {
-                sr_add_manifest($packages, $dir . '/plugins/' . $group . '/' . $plg . '/' . $plg . '.xml', 'plugin', 'plg_' . $group . '_' . $plg);
-            }
-        }
-        foreach (array($dir . '/templates', $dir . '/administrator/templates') as $base) {
-            foreach (sr_entries($base) as $tpl) {
-                sr_add_manifest($packages, $base . '/' . $tpl . '/templateDetails.xml', 'template', $tpl);
+                sr_add_manifest($packages, $core, $dir . '/plugins/' . $group . '/' . $plg . '/' . $plg . '.xml', 'plugin', 'plg_' . $group . '_' . $plg);
             }
         }
         foreach (array('packages' => 'package', 'libraries' => 'library') as $sub => $type) {
             foreach (sr_entries($dir . '/administrator/manifests/' . $sub) as $file) {
                 if (substr($file, -4) === '.xml') {
-                    sr_add_manifest($packages, $dir . '/administrator/manifests/' . $sub . '/' . $file, $type, substr($file, 0, -4));
+                    sr_add_manifest($packages, $core, $dir . '/administrator/manifests/' . $sub . '/' . $file, $type, substr($file, 0, -4));
                 }
             }
         }
@@ -580,8 +604,9 @@ cms_value() {
         esac
     done < "$err_file"
     rm -f "$err_file"
-    framework="$(printf '%s\n' "$output" | sed -n 1p)"
-    packages="$(printf '%s\n' "$output" | sed -n 2p)"
+    # Die letzten beiden Zeilen: Startwarnungen der CLI landen sonst davor.
+    framework="$(printf '%s\n' "$output" | tail -n2 | sed -n 1p)"
+    packages="$(printf '%s\n' "$output" | tail -n1)"
     case "$framework" in '{'*'}') cms_framework_json="$framework" ;; esac
     case "$packages" in
         '['*']') [ "$packages" != "[]" ] && cms_packages_json="$packages" ;;
