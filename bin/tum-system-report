@@ -707,6 +707,7 @@ function walk(deps) {
         if (p.dependencies && typeof p.dependencies === "object") { walk(p.dependencies); }
     });
 }
+// Nach -e und -- stehen die Verzeichnisse ab argv[1].
 process.argv.slice(1).forEach(function (dir, i) {
     var label = "packages.npm[" + (i + 1) + "]";
     var data;
@@ -729,9 +730,11 @@ process.argv.slice(1).forEach(function (dir, i) {
         process.stderr.write(label + ": not readable\n");
     }
 });
+// Wie PackageCollector::limit() (Name, dann Version, bytewise), damit bei
+// mehr als 3000 Paketen dieselben wegfallen.
+function cmp(x, y) { return x < y ? -1 : (x > y ? 1 : 0); }
 result.sort(function (a, b) {
-    var x = a.name + "@" + a.version, y = b.name + "@" + b.version;
-    return x < y ? -1 : (x > y ? 1 : 0);
+    return cmp(a.name, b.name) || cmp(a.version, b.version);
 });
 console.log(JSON.stringify({ version: process.versions.node }));
 console.log(JSON.stringify(result.slice(0, 3000)));
@@ -750,7 +753,7 @@ npm_value() {
     fi
     err_file="$(mktemp)"
     # Leeres NODE_OPTIONS: kein --require o. Ä. aus der Umgebung.
-    if ! output="$(NODE_OPTIONS='' "$node_bin" -e "$NPM_EXTRACT" "${npm_dirs[@]}" 2>"$err_file")"; then
+    if ! output="$(NODE_OPTIONS='' "$node_bin" -e "$NPM_EXTRACT" -- "${npm_dirs[@]}" 2>"$err_file")"; then
         errors+=("packages.npm: node failed")
         output=""
     fi
