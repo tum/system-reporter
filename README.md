@@ -243,6 +243,26 @@ TUM_SYSTEM_REPORT_TOKEN="$TOKEN" bash tum-system-report --send-payload payload.j
 - PyPI-Pakete und `runtime.python` wertet das Portal ab der Version aus, die
   das Ökosystem PyPI kennt.
 
+### Node.js-Anwendungen (npm)
+
+`--npm DIR` meldet die Produktionspakete aus `DIR/package-lock.json` für den
+Abgleich mit OSV im Ökosystem npm, nach denselben Regeln wie das
+Laravel-Paket: ohne `dev`- und `devOptional`-Pakete und ohne verlinkte
+Workspaces, lockfileVersion 1 bis 3. Gelesen wird mit der Node-CLI (`--node`,
+Default `node`); deren Version meldet das Skript als `runtime.node`. `--node`
+deshalb auf die Version zeigen lassen, mit der die Anwendung läuft.
+
+```bash
+tum-system-report --config ~/.tum-system-report.conf --npm ~/apps/meine-app --dry-run
+```
+
+- Gemeldet werden nur Name und Version, keine Pfade; nur prüfbare Versionen
+  (keine Git- oder Datei-Quellen).
+- `--npm` lässt sich mehrfach angeben, wenn mehrere Projekte zu *einer*
+  Anwendung gehören.
+- Für Container-Images wie oben aus der CI, im Image:
+  `--dry-run --container --npm /app --node node`.
+
 ## Entwicklung
 
 ```bash
@@ -253,12 +273,19 @@ composer analyse   # PHPStan Level 8 (Larastan)
 ```
 
 CI prüft PHP 8.2–8.5 gegen Laravel 12 und 13 und das Server-Skript mit
-`shellcheck`; der Python-Teil braucht `python3` auf dem Runner; `tests/Unit/ServerScriptTest.php` führt es gegen ein
+`shellcheck`; der Python-Teil braucht `python3`, der npm-Teil `node` auf dem Runner; `tests/Unit/ServerScriptTest.php` führt es gegen ein
 Fixture-Verzeichnis und einen lokalen Testserver aus. Laravel 11 wird nicht
 unterstützt: Die Linie ist EOL, und Composer blockiert alle 11.x-Versionen
 wegen offener Sicherheitslücken.
 
 ## Änderungen
+
+### 2.6.0
+
+- `bin/tum-system-report --npm DIR`: Produktionspakete aus `package-lock.json`
+  (`packages.npm`) nach denselben Regeln wie das Laravel-Paket
+- `runtime.node` (Version der Node-CLI, wählbar mit `--node`), sobald das
+  Skript Node braucht (`--npm`)
 
 ### 2.5.0
 
