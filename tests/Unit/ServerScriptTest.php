@@ -371,6 +371,82 @@ SH);
         $this->assertArrayNotHasKey('packages', $payload);
     }
 
+    public function test_npm_packages_and_node_runtime(): void
+    {
+        $node = trim((string) shell_exec('command -v node'));
+        if ($node === '') {
+            $this->markTestSkipped('node nötig');
+        }
+        // App 1: lockfileVersion 3
+        mkdir($this->root.'/srv/next', 0777, true);
+        file_put_contents($this->root.'/srv/next/package-lock.json', json_encode([
+            'lockfileVersion' => 3,
+            'packages' => [
+                '' => ['name' => 'app', 'version' => '1.0.0'],
+                'node_modules/next' => ['version' => '16.0.1', 'resolved' => 'https://secret.example/next.tgz'],
+                'node_modules/@scope/pkg' => ['version' => '2.0.0'],
+                'node_modules/a' => ['version' => '1.1.0'],
+                'node_modules/a-b' => ['version' => '1.0.0'],
+                'node_modules/a/node_modules/b' => ['version' => '10.0.0'],
+                'node_modules/b' => ['version' => '9.0.0'],
+                'node_modules/a/node_modules/@scope/pkg' => ['version' => '2.0.0'],
+                'node_modules/eslint' => ['version' => '9.0.0', 'dev' => true],
+                'node_modules/fsevents' => ['version' => '2.3.3', 'devOptional' => true],
+                'node_modules/local' => ['resolved' => 'packages/local', 'link' => true],
+                'node_modules/alias' => ['name' => 'real-pkg', 'version' => '3.0.0'],
+                'node_modules/gitdep' => ['version' => 'git+https://example.test/x.git'],
+                'packages/local' => ['version' => '0.0.1'],
+            ],
+        ]));
+        // App 2: lockfileVersion 1 mit verschachtelten dependencies
+        mkdir($this->root.'/srv/legacy', 0777, true);
+        file_put_contents($this->root.'/srv/legacy/package-lock.json', json_encode([
+            'lockfileVersion' => 1,
+            'dependencies' => [
+                'lodash' => ['version' => '4.17.21', 'dependencies' => ['nested' => ['version' => '1.0.0']]],
+                'mocha' => ['version' => '10.0.0', 'dev' => true],
+            ],
+        ]));
+
+        $result = $this->runScript([
+            '--dry-run',
+            '--node', $node,
+            '--npm', $this->root.'/srv/next',
+            '--npm', $this->root.'/srv/legacy',
+            '--npm', $this->root.'/srv/fehlt',
+        ]);
+        $this->assertSame(0, $result['exit'], $result['stderr']);
+        $payload = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertMatchesRegularExpression('/^\d+\.\d+\.\d+/', $payload['runtime']['node']['version']);
+        $this->assertSame([
+            ['name' => '@scope/pkg', 'version' => '2.0.0'],
+            ['name' => 'a', 'version' => '1.1.0'],
+            ['name' => 'a-b', 'version' => '1.0.0'],
+            ['name' => 'b', 'version' => '10.0.0'],
+            ['name' => 'b', 'version' => '9.0.0'],
+            ['name' => 'lodash', 'version' => '4.17.21'],
+            ['name' => 'nested', 'version' => '1.0.0'],
+            ['name' => 'next', 'version' => '16.0.1'],
+            ['name' => 'real-pkg', 'version' => '3.0.0'],
+        ], $payload['packages']['npm']);
+        $this->assertSame(['packages.npm[3]: no package-lock.json'], $payload['collect_errors']);
+        $this->assertContains('runtime', $payload['reporter']['capabilities']);
+        $this->assertContains('packages', $payload['reporter']['capabilities']);
+        $this->assertStringNotContainsString($this->root, $result['stdout'], 'keine Pfade im Payload');
+        $this->assertStringNotContainsString('secret.example', $result['stdout']);
+    }
+
+    public function test_missing_node_is_a_collect_error(): void
+    {
+        mkdir($this->root.'/srv/app', 0777, true);
+        $result = $this->runScript(['--dry-run', '--node', '/nonexistent/node', '--npm', $this->root.'/srv/app']);
+        $payload = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertSame(['packages.npm: node not found'], $payload['collect_errors']);
+        $this->assertArrayNotHasKey('packages', $payload);
+    }
+
     public function test_container_mode_reports_image_without_host_values(): void
     {
         $result = $this->runScript([

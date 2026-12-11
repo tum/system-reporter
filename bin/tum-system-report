@@ -9,7 +9,8 @@
 #   tum-system-report [--dry-run] [--config DATEI] [--random-delay SEKUNDEN]
 #                     [--composer VERZEICHNIS]... [--php PHP-BINARY]
 #                     [--wordpress VERZEICHNIS | --joomla VERZEICHNIS]
-#                     [--python PYTHON-BINARY] [--container]
+#                     [--python PYTHON-BINARY]
+#                     [--npm VERZEICHNIS]... [--node NODE-BINARY] [--container]
 #                     [--hostname NAME] [--environment ENV]
 #                     [--app-name NAME] [--app-version VERSION]
 #   tum-system-report --send-payload DATEI [--config DATEI]
@@ -24,6 +25,9 @@
 # PHP-CLI gemeldet: --php auf die Version zeigen lassen, mit der die Seite läuft.
 # --python meldet Version und installierte Pakete dieses Python (z. B. eines
 # venv) für Support-Ende und Schwachstellen-Abgleich.
+# --npm meldet die Produktionspakete aus package-lock.json einer
+# Node.js-Anwendung; mehrfach angebbar. Gelesen wird mit der Node-CLI
+# (Default: node), deren Version ebenfalls gemeldet wird.
 # --container: Meldung aus einem Container-Image (z. B. in der CI). Kernel,
 # Uptime und Neustart gehören dann dem Host, Updates kommen mit dem nächsten
 # Image — gemeldet wird nur os-release, ohne Patchstand.
@@ -38,7 +42,7 @@
 
 set -euo pipefail
 
-VERSION="2.5.0"
+VERSION="2.6.0"
 SCHEMA="tum.system-report/v2"
 DEFAULT_URL="https://portal.it.tum.de/interface/systems/report"
 
@@ -54,6 +58,8 @@ random_delay=0
 composer_dirs=()
 php_bin="${TUM_SYSTEM_REPORT_PHP:-php}"
 python_bin=""
+npm_dirs=()
+node_bin="${TUM_SYSTEM_REPORT_NODE:-node}"
 cms_kind=""
 cms_dir=""
 container=0
@@ -82,6 +88,8 @@ while [ $# -gt 0 ]; do
             cms_dir="${2:?$1 braucht ein Verzeichnis}"; shift ;;
         --php) php_bin="${2:?--php braucht ein PHP-Binary}"; shift ;;
         --python) python_bin="${2:?--python braucht ein Python-Binary}"; shift ;;
+        --npm) npm_dirs+=("${2:?--npm braucht ein Verzeichnis}"); shift ;;
+        --node) node_bin="${2:?--node braucht ein Node-Binary}"; shift ;;
         --container) container=1 ;;
         --hostname) hostname_override="${2:?--hostname braucht einen Namen}"; shift ;;
         --environment) environment="${2:?--environment braucht einen Wert}"; shift ;;
@@ -668,6 +676,102 @@ python_value() {
     return 0
 }
 
+# --- npm ---------------------------------------------------------------
+
+# Liest je Verzeichnis package-lock.json wie das Laravel-Paket
+# (PackageCollector): ohne dev, devOptional und verlinkte Workspaces;
+# lockfileVersion 2/3 aus "packages", 1 aus den verschachtelten
+# "dependencies". Nur prüfbare Versionen, nur Name und Version.
+# Zeile 1: Laufzeit, Zeile 2: Pakete [{"name","version"}]. Fehler je
+# Verzeichnis auf stderr, ohne Pfad.
+# Bewusst ohne neuere Syntax: läuft auch mit älteren Node-Versionen.
+# shellcheck disable=SC2016 # JavaScript: $ soll nicht expandieren
+NPM_EXTRACT='
+var fs = require("fs");
+var checkable = /^v?\d+(\.\d+)*([-+.][0-9A-Za-z.+-]*)?$/;
+var result = [];
+var seen = {};
+function add(name, version) {
+    if (typeof name !== "string" || typeof version !== "string" || name === "") { return; }
+    if (name.length > 214 || version.length > 64 || !checkable.test(version) || /-dev$/.test(version)) { return; }
+    var key = name.toLowerCase() + "@" + version;
+    if (seen[key]) { return; }
+    seen[key] = true;
+    result.push({ name: name, version: version });
+}
+function walk(deps) {
+    Object.keys(deps).forEach(function (name) {
+        var p = deps[name];
+        if (!p || typeof p !== "object" || p.dev) { return; }
+        add(name, p.version);
+        if (p.dependencies && typeof p.dependencies === "object") { walk(p.dependencies); }
+    });
+}
+// Nach -e und -- stehen die Verzeichnisse ab argv[1].
+process.argv.slice(1).forEach(function (dir, i) {
+    var label = "packages.npm[" + (i + 1) + "]";
+    var data;
+    try {
+        data = JSON.parse(fs.readFileSync(dir + "/package-lock.json", "utf8"));
+    } catch (e) {
+        process.stderr.write(label + (e && e.code === "ENOENT" ? ": no package-lock.json" : ": not readable") + "\n");
+        return;
+    }
+    if (data && typeof data.packages === "object" && data.packages) {
+        Object.keys(data.packages).forEach(function (path) {
+            var p = data.packages[path];
+            var at = path.lastIndexOf("node_modules/");
+            if (at < 0 || !p || typeof p !== "object" || p.dev || p.devOptional || p.link) { return; }
+            add(typeof p.name === "string" ? p.name : path.slice(at + "node_modules/".length), p.version);
+        });
+    } else if (data && typeof data.dependencies === "object" && data.dependencies) {
+        walk(data.dependencies);
+    } else {
+        process.stderr.write(label + ": not readable\n");
+    }
+});
+// Wie PackageCollector::limit() (Name, dann Version, bytewise), damit bei
+// mehr als 3000 Paketen dieselben wegfallen.
+function cmp(x, y) { return x < y ? -1 : (x > y ? 1 : 0); }
+result.sort(function (a, b) {
+    return cmp(a.name, b.name) || cmp(a.version, b.version);
+});
+console.log(JSON.stringify({ version: process.versions.node }));
+console.log(JSON.stringify(result.slice(0, 3000)));
+'
+
+# Setzen $node_runtime_json und $npm_json; Fehler landen in $errors.
+node_runtime_json=""
+npm_json=""
+
+npm_value() {
+    local output err_file line runtime packages
+    [ "${#npm_dirs[@]}" -eq 0 ] && return 0
+    if ! command -v "$node_bin" >/dev/null 2>&1; then
+        errors+=("packages.npm: node not found")
+        return 0
+    fi
+    err_file="$(mktemp)"
+    # Leeres NODE_OPTIONS: kein --require o. Ä. aus der Umgebung.
+    if ! output="$(NODE_OPTIONS='' "$node_bin" -e "$NPM_EXTRACT" -- "${npm_dirs[@]}" 2>"$err_file")"; then
+        errors+=("packages.npm: node failed")
+        output=""
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            packages.npm*) errors+=("$line") ;;
+        esac
+    done < "$err_file"
+    rm -f "$err_file"
+    runtime="$(printf '%s\n' "$output" | tail -n2 | sed -n 1p)"
+    packages="$(printf '%s\n' "$output" | tail -n1)"
+    case "$runtime" in '{'*'}') node_runtime_json="$runtime" ;; esac
+    case "$packages" in
+        '['*']') [ "$packages" != "[]" ] && npm_json="$packages" ;;
+    esac
+    return 0
+}
+
 build_payload() {
     local reported_at os_obj instance_obj reporter_obj app_obj runtime_obj errors_json="" e capabilities
     local kernel="" uptime="" packages_json
@@ -684,10 +788,11 @@ build_payload() {
     cms_value
     php_runtime_value
     python_value
-    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ]; then
+    npm_value
+    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ] || [ -n "$node_runtime_json" ]; then
         capabilities="$capabilities,\"runtime\""
     fi
-    if [ "${#composer_dirs[@]}" -gt 0 ] || [ -n "$python_bin" ] || [ -n "$cms_kind" ]; then
+    if [ "${#composer_dirs[@]}" -gt 0 ] || [ -n "$python_bin" ] || [ -n "$cms_kind" ] || [ "${#npm_dirs[@]}" -gt 0 ]; then
         capabilities="$capabilities,\"packages\""
     fi
     [ "$container" -eq 1 ] && capabilities="$capabilities,\"container\""
@@ -709,11 +814,11 @@ build_payload() {
     app_obj="$(json_obj name "$(json_str_max "$app_name" 150)" version "$(json_str_max "$app_version" 64)" framework "$cms_framework_json")"
     [ "$app_obj" = "{}" ] && app_obj=""
     runtime_obj=""
-    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ]; then
-        runtime_obj="$(json_obj php "$php_runtime_json" python "$python_runtime_json")"
+    if [ -n "$python_runtime_json" ] || [ -n "$php_runtime_json" ] || [ -n "$node_runtime_json" ]; then
+        runtime_obj="$(json_obj php "$php_runtime_json" python "$python_runtime_json" node "$node_runtime_json")"
     fi
 
-    packages_json="$(json_obj composer "$composer_json" pypi "$pypi_json" "${cms_kind:-cms}" "$cms_packages_json")"
+    packages_json="$(json_obj composer "$composer_json" npm "$npm_json" pypi "$pypi_json" "${cms_kind:-cms}" "$cms_packages_json")"
     [ "$packages_json" = "{}" ] && packages_json=""
 
     reporter_obj="$(json_obj \
