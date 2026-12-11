@@ -108,7 +108,7 @@ nur `bash` und `curl`, keine Root-Rechte und kein PHP. Unterstützt werden
 ```bash
 # Version festlegen, Skript holen und prüfen
 curl -fsSLo /usr/local/bin/tum-system-report \
-  https://raw.githubusercontent.com/tum/system-reporter/v2.3.0/bin/tum-system-report
+  https://raw.githubusercontent.com/tum/system-reporter/v2.6.0/bin/tum-system-report
 chmod 755 /usr/local/bin/tum-system-report
 tum-system-report --dry-run        # zeigt den Payload, sendet nichts
 
@@ -143,7 +143,7 @@ mit bekannten Schwachstellen:
 
 ```bash
 mkdir -p ~/bin && curl -fsSLo ~/bin/tum-system-report \
-  https://raw.githubusercontent.com/tum/system-reporter/v2.3.0/bin/tum-system-report
+  https://raw.githubusercontent.com/tum/system-reporter/v2.6.0/bin/tum-system-report
 chmod 700 ~/bin/tum-system-report
 install -m 600 /dev/null ~/.tum-system-report.conf
 echo 'TOKEN=itps_…' > ~/.tum-system-report.conf
@@ -224,7 +224,7 @@ Runner:
 
 ```bash
 curl -fsSLo tum-system-report \
-  https://raw.githubusercontent.com/tum/system-reporter/v2.3.0/bin/tum-system-report
+  https://raw.githubusercontent.com/tum/system-reporter/v2.6.0/bin/tum-system-report
 docker run --rm -v "$PWD/tum-system-report:/tmp/tum-system-report:ro" --entrypoint bash "$IMAGE" \
   /tmp/tum-system-report --dry-run --container --python python \
   --hostname meine-app --environment production --app-version "$GITHUB_SHA" > payload.json
@@ -262,6 +262,8 @@ tum-system-report --config ~/.tum-system-report.conf --npm ~/apps/meine-app --dr
   Anwendung gehören.
 - Für Container-Images wie oben aus der CI, im Image:
   `--dry-run --container --npm /app --node node`.
+- `runtime.node` wertet das Portal für das Support-Ende aus (endoflife.date,
+  Produkt `nodejs`), die Pakete im Abgleich mit OSV.
 
 ## Entwicklung
 
