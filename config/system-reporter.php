@@ -33,7 +33,7 @@ return [
      */
     'record_web_runtime' => env('SYSTEM_REPORTER_RECORD_WEB_RUNTIME', true),
 
-    // Ausstehende OS-Updates per "apt-get -s upgrade" ermitteln (ohne Root).
+    // Ausstehende OS-Updates per "apt-get -s dist-upgrade" ermitteln (ohne Root).
     // Auf Shared Hosting meist nicht möglich; dann steht es in collect_errors.
     'os_patch' => env('SYSTEM_REPORTER_OS_PATCH', true),
 

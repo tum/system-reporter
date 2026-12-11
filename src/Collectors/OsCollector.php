@@ -8,7 +8,7 @@ use Tum\SystemReporter\Support\ErrorBag;
 /**
  * Betriebssystem und Patchstand — alles ohne Root-Rechte.
  *
- * Ausstehende Updates ermittelt "apt-get -s upgrade" (Simulation, braucht
+ * Ausstehende Updates ermittelt "apt-get -s dist-upgrade" (Simulation, braucht
  * keine Sperre und kein Root). Andere Paketmanager meldet v2 noch nicht.
  */
 class OsCollector
